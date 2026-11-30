@@ -153,7 +153,7 @@
       }
       try {
         const b = JSON.parse(ls.get(BASE_STORE));
-        this.base = b && typeof b.rev === 'number' && b.data ? b : null;
+        this.base = b && typeof b.rev === 'number' && b.data ? { vid: null, prev: null, ...b } : null;
       } catch (e) {
         this.base = null;
       }
@@ -187,10 +187,63 @@
       return { status: res.status, json };
     },
 
-    saveBase(rev, data) {
-      this.base = { rev, data: clone(data) };
+    /**
+     * Zuletzt mit dem Server abgeglichener Stand. prev = Stand vor dem eigenen letzten Speichern –
+     * damit lässt sich eine eigene Änderung erneut einspielen, falls ein anderer Cloudflare-Standort
+     * sie wegen veralteter KV-Daten überschrieben hat.
+     */
+    saveBase(rev, vid, data, prev = null) {
+      this.base = { rev, vid: vid || null, data: clone(data), prev: prev ? clone(prev) : null };
       this.lastSync = new Date();
       ls.set(BASE_STORE, JSON.stringify(this.base));
+    },
+    /** Serverstand entspricht genau der bekannten Version */
+    isBase(cur) {
+      return cur.rev === this.base.rev && (cur.vid || null) === (this.base.vid || null);
+    },
+    /** Serverstand ist älter (veralteter KV-Cache eines anderen Standorts) – ignorieren */
+    isStale(cur) {
+      return cur.rev < this.base.rev;
+    },
+    /**
+     * Neueren bzw. abweichenden Serverstand mit dem lokalen Stand vereinen.
+     * Liefert den zu übernehmenden Stand; eigene, noch nicht gespeicherte oder überschriebene
+     * Änderungen bleiben erhalten.
+     */
+    combine(cur) {
+      const S = UP.store;
+      const remote = S.normalize(cur.data);
+      const local = clone(S.data);
+      let next;
+      if (cur.rev === this.base.rev && this.base.prev) {
+        // gleiche Revision, andere Version: eigene letzte Speicherung wurde überschrieben → erneut einspielen
+        next = S.normalize(merge(remote, local, this.base.prev));
+      } else if (same(local, this.base.data)) {
+        next = remote;
+      } else {
+        next = S.normalize(merge(remote, local, this.base.data));
+      }
+      this.saveBase(cur.rev, cur.vid, remote);
+      return { remote, next };
+    },
+    /** Zu einem Jahr mit Einträgen wechseln, wenn das angezeigte Jahr leer ist */
+    showPlannedYear(force) {
+      const S = UP.store;
+      const y = S.prefs.year;
+      const years = new Set();
+      S.data.absences.forEach((a) => {
+        for (let k = +String(a.start).slice(0, 4); k <= +String(a.end).slice(0, 4); k++) years.add(k);
+      });
+      if (!years.size || years.has(y)) return;
+      const sorted = [...years].sort((a, b) => Math.abs(a - y) - Math.abs(b - y) || b - a);
+      const target = sorted[0];
+      const n = S.data.absences.filter((a) => +String(a.start).slice(0, 4) <= target && +String(a.end).slice(0, 4) >= target).length;
+      if (force) {
+        UP.app.setYear(target);
+        UP.ui.toast(`Gemeinsamer Plan geladen – ${n} Einträge in ${target}`, { type: 'ok' });
+      } else {
+        UP.ui.toast(`${y} enthält keine Einträge, ${target} enthält ${n}.`, { actions: [{ label: `Zu ${target} wechseln`, fn: () => UP.app.setYear(target) }], timeout: 9000 });
+      }
     },
 
     setState(s, err) {
@@ -250,9 +303,11 @@
       const S = UP.store;
       const cur = r.json;
       this.setState('sync');
+      let adopted = false;
       if (!cur.exists) {
-        // Erstes Gerät: lokalen Stand als gemeinsamen Ausgangsstand speichern
-        this.base = { rev: 0, data: clone(S.data) };
+        // Erstes Gerät: lokalen Stand als gemeinsamen Ausgangsstand speichern (leere Pläne erst bei der
+        // ersten Änderung, damit nie ein leerer Stand einen vorhandenen überschreibt)
+        this.base = { rev: 0, vid: null, data: S.data.absences.length ? {} : clone(S.data), prev: null };
       } else if (!this.base) {
         // Neues Gerät: gemeinsamen Stand übernehmen
         const remote = S.normalize(cur.data);
@@ -266,17 +321,16 @@
           });
           if (!replace) next = S.normalize(adoptInto(remote, S.data));
         }
-        this.saveBase(cur.rev, remote);
+        this.saveBase(cur.rev, cur.vid, remote);
         this.apply(next);
-      } else if (cur.rev >= this.base.rev) {
-        // Bekanntes Gerät: (Offline-)Änderungen dieses Geräts auf den neuesten Stand setzen
-        const remote = S.normalize(cur.data);
-        const next = cur.rev === this.base.rev ? S.data : S.normalize(merge(remote, S.data, this.base.data));
-        this.saveBase(cur.rev, remote);
-        this.apply(next);
+        adopted = true;
+      } else if (!this.isStale(cur) && !this.isBase(cur)) {
+        // Bekanntes Gerät: Serverstand übernehmen, eigene (Offline-)Änderungen erhalten
+        this.apply(this.combine(cur).next);
       }
       this.ready = true;
-      if (!same(S.data, this.base.data) || !cur.exists) await this.push();
+      this.showPlannedYear(adopted);
+      if (!same(S.data, this.base.data)) await this.push();
       else this.setState('ok');
     },
     retryConnect() {
@@ -306,10 +360,11 @@
       try {
         for (let i = 0; i < 5; i++) {
           const local = clone(S.data);
-          if (same(local, this.base.data) && this.base.rev > 0) break;
-          const r = await this.request('PUT', { baseRev: this.base.rev, data: local, device: this.device });
+          if (same(local, this.base.data)) break;
+          const prev = this.base.data;
+          const r = await this.request('PUT', { baseRev: this.base.rev, baseVid: this.base.vid, data: local, device: this.device });
           if (r.status === 200 && r.json) {
-            this.saveBase(r.json.rev, local);
+            this.saveBase(r.json.rev, r.json.vid, local, prev);
             if (!this.again && same(S.data, local)) break;
             this.again = false;
             continue;
@@ -318,13 +373,17 @@
             const remote = S.normalize(r.json.data);
             const merged = S.normalize(merge(remote, local, this.base.data));
             const base = this.base.data;
-            this.saveBase(r.json.rev, remote);
+            this.saveBase(r.json.rev, r.json.vid, remote);
             // während der Übertragung entstandene Änderungen erhalten
             this.apply(same(S.data, local) ? merged : S.normalize(merge(merged, clone(S.data), local)));
             if (r.json.updatedBy && r.json.updatedBy !== this.device && !same(remote, base)) UP.ui.toast(`Änderungen von ${r.json.updatedBy} übernommen`);
             continue;
           }
           if (r.status === 401) return this.setState('auth');
+          if (r.status === 503 && i < 4) {
+            await new Promise((res) => setTimeout(res, 3000));
+            continue;
+          }
           throw new Error(`HTTP ${r.status}: ${(r.json && r.json.error) || ''}`);
         }
         this.setState('ok');
@@ -347,17 +406,16 @@
         if (r.status === 401) return this.setState('auth');
         if (r.status !== 200 || !r.json) throw new Error(`HTTP ${r.status}`);
         const cur = r.json;
-        if (!cur.exists || cur.rev <= this.base.rev) {
+        if (!cur.exists || this.isStale(cur) || this.isBase(cur)) {
           if (this.state !== 'pending') this.setState('ok');
           this.lastSync = new Date();
           return;
         }
         const S = UP.store;
-        if (!same(S.data, this.base.data)) return this.push(); // eigene offene Änderungen → zusammenführen
-        const remote = S.normalize(cur.data);
-        this.saveBase(cur.rev, remote);
-        this.apply(remote);
+        const { remote, next } = this.combine(cur);
+        this.apply(next);
         if (cur.updatedBy && cur.updatedBy !== this.device) UP.ui.toast(`Aktualisiert von ${cur.updatedBy}`);
+        if (!same(S.data, remote)) return this.push(); // eigene Änderungen zusätzlich speichern
         this.setState('ok');
       } catch (e) {
         this.failed(e);
