@@ -1,21 +1,26 @@
 /*
- * Geräteübergreifende Synchronisierung über Firebase – ohne Anmeldung.
- * Die App meldet sich unsichtbar anonym an; Zugriff auf die Daten erhält, wer den Teamschlüssel kennt.
- * Aktiv nur, wenn assets/js/sync-config.js ausgefüllt ist (siehe docs/firebase-sync.md).
+ * Automatische Speicherung in Cloudflare KV (Namespace „radplan-urlaub-kv“) und
+ * geräteübergreifender Abgleich – ohne Anmeldung, ohne Konfiguration.
  *
- * Datenmodell: Dokument teams/{teamschlüssel}/state/main mit
- *   json – kompletter Datenstand als JSON-Text, rev – Revisionsnummer (+1 je Schreibvorgang),
- *   updatedAt – Serverzeit, updatedBy – Name des ändernden Geräts
- * Gleichzeitige Änderungen mehrerer Geräte werden je Eintrag zusammengeführt.
+ * Server: functions/api/state.js (Cloudflare Pages Function), Endpunkt /api/state.
+ * Aktiv, sobald die App über Cloudflare Pages mit KV-Bindung ausgeliefert wird; sonst (lokale Datei,
+ * GitHub Pages, Intranet-Server) bleibt sie still und arbeitet rein lokal im Browser.
+ *
+ * Ablauf: Jede Datenänderung wird nach kurzer Pause übertragen. Der Server führt eine Revisionsnummer;
+ * hat ein anderes Gerät zwischenzeitlich gespeichert, liefert er 409 mit dem aktuellen Stand, und die
+ * Änderungen werden je Eintrag zusammengeführt und erneut gesendet. Änderungen anderer Geräte werden
+ * beim Öffnen, beim Zurückkehren in den Tab und alle 20 Sekunden abgeholt.
  */
 (function (UP) {
   'use strict';
 
-  const SDK = '10.12.2';
-  const KEY_STORE = 'urlaubsplaner.sync.key';
-  const BASE_STORE = 'urlaubsplaner.sync.base.v1';
+  const API = 'api/state';
+  const BASE_STORE = 'urlaubsplaner.kv.base.v1';
   const DEVICE_STORE = 'urlaubsplaner.sync.device';
+  const TOKEN_STORE = 'urlaubsplaner.kv.token';
   const COLLECTIONS = ['employees', 'absences', 'types', 'groups'];
+  const POLL_MS = 20000;
+  const DEBOUNCE_MS = 700;
 
   /* ------------------------------------------------------------- Helfer */
 
@@ -28,13 +33,29 @@
         : JSON.stringify(v);
   const same = (a, b) => stable(a) === stable(b);
   const clone = (o) => JSON.parse(JSON.stringify(o));
-  const validKey = (k) => typeof k === 'string' && /^[A-Za-z0-9_-]{32,64}$/.test(k);
-
-  function randomKey() {
-    const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
-    const bytes = crypto.getRandomValues(new Uint8Array(40));
-    return Array.from(bytes, (b) => abc[b % abc.length]).join('');
-  }
+  const ls = {
+    get(k) {
+      try {
+        return localStorage.getItem(k);
+      } catch (e) {
+        return null;
+      }
+    },
+    set(k, v) {
+      try {
+        localStorage.setItem(k, v);
+      } catch (e) {
+        /* Speicher voll/gesperrt – Abgleich funktioniert bis zum Neuladen */
+      }
+    },
+    del(k) {
+      try {
+        localStorage.removeItem(k);
+      } catch (e) {
+        /* */
+      }
+    }
+  };
 
   function defaultDeviceName() {
     const ua = navigator.userAgent;
@@ -75,190 +96,130 @@
     return out;
   }
 
-  function loadScript(src) {
-    return new Promise((resolve, reject) => {
-      const s = document.createElement('script');
-      s.src = src;
-      s.onload = resolve;
-      s.onerror = () => reject(new Error(`Laden fehlgeschlagen: ${src}`));
-      document.head.appendChild(s);
+  /**
+   * Erstabgleich eines Geräts mit eigenem Datenstand: Mitarbeitende werden über den Namen den
+   * gemeinsamen Datensätzen zugeordnet (IDs werden je Gerät zufällig erzeugt), damit keine Dubletten
+   * entstehen. Danach werden Einträge des Geräts ergänzt, die im gemeinsamen Stand fehlen.
+   */
+  function adoptInto(remote, local) {
+    const l = clone(local);
+    const byName = new Map((remote.employees || []).map((e) => [String(e.name).trim().toLowerCase(), e.id]));
+    const map = new Map();
+    l.employees.forEach((e) => {
+      const rid = byName.get(String(e.name).trim().toLowerCase());
+      if (rid && rid !== e.id) map.set(e.id, rid);
     });
+    const remoteEmp = new Set((remote.employees || []).map((e) => e.id));
+    l.employees = l.employees.filter((e) => !map.has(e.id) && !remoteEmp.has(e.id));
+    l.absences = l.absences.map((a) => (map.has(a.employeeId) ? { ...a, employeeId: map.get(a.employeeId) } : a));
+    const out = clone(remote);
+    out.employees = [...out.employees, ...l.employees];
+    const ids = new Set(out.absences.map((a) => a.id));
+    l.absences.forEach((a) => !ids.has(a.id) && out.absences.push(a));
+    return out;
   }
 
   /* ------------------------------------------------------------ Modul */
 
-  const cfg = window.UP_SYNC_CONFIG || {};
-  const configured = !!(cfg.firebase && cfg.firebase.apiKey && cfg.firebase.projectId);
-
   const sync = (UP.sync = {
-    configured,
     merge,
     state: 'off',
     lastSync: null,
-    key: null,
-    base: null,
+    base: null, // { rev, data } – zuletzt mit dem Server abgeglichener Stand
+    ready: false,
     applying: false,
-    pending: false,
-    unsub: null,
+    busy: false,
+    again: false,
 
     get device() {
-      try {
-        return localStorage.getItem(DEVICE_STORE) || defaultDeviceName();
-      } catch (e) {
-        return defaultDeviceName();
-      }
+      return ls.get(DEVICE_STORE) || defaultDeviceName();
     },
     set device(v) {
-      try {
-        localStorage.setItem(DEVICE_STORE, String(v || '').trim().slice(0, 40) || defaultDeviceName());
-      } catch (e) {
-        /* */
-      }
+      ls.set(DEVICE_STORE, String(v || '').trim().slice(0, 40) || defaultDeviceName());
     },
-    /** Einrichtungslink für weitere Geräte */
-    get link() {
-      return this.key ? `${location.origin}${location.pathname}#sync=${this.key}` : '';
+    get token() {
+      return ls.get(TOKEN_STORE) || '';
     },
 
     async init() {
       this.btn = document.getElementById('btn-sync');
-      if (!configured) return;
-      this.btn.hidden = false;
-      this.btn.addEventListener('click', () => this.dialog());
+      if (!/^https?:$/.test(location.protocol)) return;
 
-      // Schlüssel aus Einrichtungslink (#sync=…) übernehmen und aus der Adresszeile entfernen
-      const m = location.hash.match(/(?:^#|&)sync=([A-Za-z0-9_-]+)/);
-      if (m && validKey(m[1])) {
-        this.storeKey(m[1]);
+      // Zugangsschlüssel aus Link (#key=…) übernehmen, falls auf dem Server SYNC_TOKEN gesetzt ist
+      const m = location.hash.match(/(?:^#|&)key=([^&]+)/);
+      if (m) {
+        ls.set(TOKEN_STORE, decodeURIComponent(m[1]));
         history.replaceState(null, '', location.pathname + location.search);
-        UP.ui.toast('Dieses Gerät ist jetzt mit dem Team verbunden.', { type: 'ok' });
       }
       try {
-        this.key = localStorage.getItem(KEY_STORE) || null;
-      } catch (e) {
-        this.key = null;
-      }
-      if (!this.key && validKey(cfg.teamKey)) this.key = cfg.teamKey;
-      this.loadBase();
-
-      UP.store.subscribe((kind) => {
-        if (kind === 'data' && !this.applying && this.ready && this.base) this.schedule();
-      });
-      window.addEventListener('online', () => this.pending && this.push());
-
-      if (!this.key) return this.setState('setup');
-      this.connect();
-    },
-
-    storeKey(k) {
-      try {
-        localStorage.setItem(KEY_STORE, k);
-      } catch (e) {
-        /* */
-      }
-      this.key = k;
-    },
-    loadBase() {
-      try {
-        const b = JSON.parse(localStorage.getItem(BASE_STORE));
-        this.base = b && b.team === this.key ? b : null;
+        const b = JSON.parse(ls.get(BASE_STORE));
+        this.base = b && typeof b.rev === 'number' && b.data ? b : null;
       } catch (e) {
         this.base = null;
       }
+
+      UP.store.subscribe((kind) => {
+        if (kind === 'data' && !this.applying && this.ready) this.schedule();
+      });
+      window.addEventListener('online', () => this.ready && this.pull());
+      window.addEventListener('focus', () => this.ready && this.pull());
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && this.ready) this.pull();
+        // Beim Verlassen ausstehende Änderungen sofort senden
+        if (document.visibilityState === 'hidden' && this.timer) {
+          clearTimeout(this.timer);
+          this.timer = null;
+          this.push();
+        }
+      });
+      setInterval(() => document.visibilityState === 'visible' && this.ready && !this.busy && this.pull(), POLL_MS);
+
+      this.connect();
     },
+
+    async request(method, body) {
+      const headers = { accept: 'application/json' };
+      if (body) headers['content-type'] = 'application/json';
+      if (this.token) headers['x-sync-token'] = this.token;
+      const res = await fetch(API, { method, headers, body: body ? JSON.stringify(body) : undefined, cache: 'no-store', keepalive: method === 'PUT' && JSON.stringify(body).length < 60000 });
+      const ct = res.headers.get('content-type') || '';
+      const json = ct.includes('application/json') ? await res.json().catch(() => null) : null;
+      return { status: res.status, json };
+    },
+
     saveBase(rev, data) {
-      this.base = { team: this.key, rev, data: clone(data) };
+      this.base = { rev, data: clone(data) };
       this.lastSync = new Date();
-      try {
-        localStorage.setItem(BASE_STORE, JSON.stringify(this.base));
-      } catch (e) {
-        /* Speicher voll – Abgleich funktioniert bis zum Neuladen */
-      }
+      ls.set(BASE_STORE, JSON.stringify(this.base));
     },
 
     setState(s, err) {
-      if (err) console.warn('[Sync]', err);
+      if (err) console.warn('[Cloud]', err);
       this.state = s;
       const LABELS = {
-        setup: 'Nicht eingerichtet – klicken zum Einrichten',
         sync: 'Wird abgeglichen …',
-        pending: 'Änderungen werden übertragen …',
-        ok: 'Synchronisiert',
-        offline: 'Offline – Änderungen werden später übertragen',
+        pending: 'Änderungen werden gespeichert …',
+        ok: 'In der Cloud gespeichert und synchronisiert',
+        offline: 'Offline – Änderungen werden später gespeichert',
+        auth: 'Zugangsschlüssel erforderlich – klicken',
         error: 'Fehler – Details in der Browser-Konsole'
       };
       if (this.btn) {
+        this.btn.hidden = s === 'off';
         this.btn.dataset.sync = s;
-        this.btn.title = `Synchronisierung: ${LABELS[s] || ''}`;
+        this.btn.title = `Cloud-Speicherung: ${LABELS[s] || ''}`;
       }
       if (this.onState) this.onState();
     },
-    isOffline(e) {
-      return !navigator.onLine || ['unavailable', 'deadline-exceeded'].includes(e && e.code);
-    },
 
-    /** Firebase laden, unsichtbar anonym anmelden, abgleichen */
-    async connect() {
-      this.setState('sync');
-      try {
-        if (!window.firebase || !window.firebase.firestore) {
-          await loadScript(`https://www.gstatic.com/firebasejs/${SDK}/firebase-app-compat.js`);
-          await loadScript(`https://www.gstatic.com/firebasejs/${SDK}/firebase-auth-compat.js`);
-          await loadScript(`https://www.gstatic.com/firebasejs/${SDK}/firebase-firestore-compat.js`);
-        }
-        if (!this.fb) {
-          firebase.initializeApp(cfg.firebase);
-          this.fb = { auth: firebase.auth(), db: firebase.firestore() };
-        }
-        if (!this.fb.auth.currentUser) await this.fb.auth.signInAnonymously();
-        this.ref = this.fb.db.collection('teams').doc(this.key).collection('state').doc('main');
-        await this.start();
-      } catch (e) {
-        this.setState(this.isOffline(e) || /Laden fehlgeschlagen/.test(e.message) ? 'offline' : 'error', e);
-        clearTimeout(this.retry);
-        this.retry = setTimeout(() => this.connect(), 20000);
-      }
-    },
-
-    stamp() {
-      return firebase.firestore.FieldValue.serverTimestamp();
-    },
-
-    async start() {
-      const S = UP.store;
-      const snap = await this.ref.get();
-      if (!snap.exists) {
-        // Erstes Gerät des Teams: lokalen Stand als Ausgangsstand hochladen
-        await this.ref.set({ json: JSON.stringify(S.data), rev: 1, updatedAt: this.stamp(), updatedBy: this.device });
-        this.saveBase(1, S.data);
-      } else if (!this.base) {
-        // Neues Gerät: Cloud-Stand übernehmen (nach Rückfrage, falls hier bereits Einträge existieren)
-        const d = snap.data();
-        const remote = JSON.parse(d.json);
-        if (S.data.absences.length && !same(remote, S.data)) {
-          const ok = await UP.ui.confirmDialog({
-            title: 'Gemeinsamen Stand übernehmen?',
-            message: `Im Team liegen ${remote.absences.length} Einträge, in diesem Browser ${S.data.absences.length}. Der Stand dieses Browsers wird durch den gemeinsamen Stand ersetzt. Tipp: vorher über „Export“ eine Sicherung erstellen.`,
-            confirm: 'Übernehmen'
-          });
-          if (!ok) {
-            this.setState('setup');
-            return;
-          }
-        }
-        this.saveBase(d.rev, remote);
-        this.apply(remote);
-      } else {
-        // Bekanntes Gerät: zwischenzeitliche (Offline-)Änderungen zusammenführen
-        this.ready = true;
-        await this.push();
-      }
-      this.ready = true;
-      this.listen();
-      if (this.state !== 'error' && this.state !== 'offline') this.setState('ok');
+    failed(e) {
+      this.setState(navigator.onLine ? 'error' : 'offline', e);
+      clearTimeout(this.retry);
+      this.retry = setTimeout(() => (this.ready ? this.push() : this.connect()), 15000);
     },
 
     apply(data) {
+      if (same(data, UP.store.data)) return;
       this.applying = true;
       try {
         UP.store.applyRemote(data);
@@ -267,176 +228,187 @@
       }
     },
 
+    /** Erstverbindung: Serverstand laden und mit dem lokalen Stand abgleichen */
+    async connect() {
+      if (!this.btnBound && this.btn) {
+        this.btn.addEventListener('click', () => this.dialog());
+        this.btnBound = true;
+      }
+      let r;
+      try {
+        r = await this.request('GET');
+      } catch (e) {
+        // Netzwerkfehler: nur anzeigen, wenn bereits früher synchronisiert wurde
+        if (this.base) this.failed(e);
+        else this.retryConnect();
+        return;
+      }
+      if (r.status === 401) return this.setState('auth');
+      if (!r.json || r.status === 404 || r.status === 405) return this.setState('off'); // kein Cloudflare-Backend
+      if (r.status !== 200) return this.failed(new Error(`HTTP ${r.status}: ${r.json.error || ''}`));
+
+      const S = UP.store;
+      const cur = r.json;
+      this.setState('sync');
+      if (!cur.exists) {
+        // Erstes Gerät: lokalen Stand als gemeinsamen Ausgangsstand speichern
+        this.base = { rev: 0, data: clone(S.data) };
+      } else if (!this.base) {
+        // Neues Gerät: gemeinsamen Stand übernehmen
+        const remote = S.normalize(cur.data);
+        let next = remote;
+        if (S.data.absences.length && !same(remote, S.data)) {
+          const replace = await UP.ui.confirmDialog({
+            title: 'Gemeinsamen Planungsstand laden',
+            message: `In der Cloud liegen ${remote.absences.length} Einträge, in diesem Browser ${S.data.absences.length}. „Übernehmen“ ersetzt den Stand dieses Browsers, „Zusammenführen“ ergänzt fehlende Einträge dieses Browsers im gemeinsamen Stand.`,
+            confirm: 'Übernehmen',
+            cancel: 'Zusammenführen'
+          });
+          if (!replace) next = S.normalize(adoptInto(remote, S.data));
+        }
+        this.saveBase(cur.rev, remote);
+        this.apply(next);
+      } else if (cur.rev >= this.base.rev) {
+        // Bekanntes Gerät: (Offline-)Änderungen dieses Geräts auf den neuesten Stand setzen
+        const remote = S.normalize(cur.data);
+        const next = cur.rev === this.base.rev ? S.data : S.normalize(merge(remote, S.data, this.base.data));
+        this.saveBase(cur.rev, remote);
+        this.apply(next);
+      }
+      this.ready = true;
+      if (!same(S.data, this.base.data) || !cur.exists) await this.push();
+      else this.setState('ok');
+    },
+    retryConnect() {
+      clearTimeout(this.retry);
+      this.retry = setTimeout(() => this.connect(), 30000);
+    },
+
     schedule() {
       clearTimeout(this.timer);
       this.setState('pending');
-      this.timer = setTimeout(() => this.push(), 800);
+      this.timer = setTimeout(() => {
+        this.timer = null;
+        this.push();
+      }, DEBOUNCE_MS);
     },
 
-    /** Lokalen Stand per Transaktion übertragen (mit Zusammenführung bei Konflikt) */
+    /** Lokalen Stand speichern; bei zwischenzeitlicher Änderung zusammenführen und erneut senden */
     async push() {
-      const S = UP.store;
-      if (!this.ready || !this.base || this.applying || !this.ref) return;
-      const local = clone(S.data);
-      const base = this.base;
+      if (!this.ready || !this.base) return;
+      if (this.busy) {
+        this.again = true;
+        return;
+      }
+      this.busy = true;
       this.setState('pending');
+      const S = UP.store;
       try {
-        const result = await this.fb.db.runTransaction(async (tx) => {
-          const snap = await tx.get(this.ref);
-          const rev = snap.exists ? snap.data().rev : 0;
-          const remote = snap.exists ? JSON.parse(snap.data().json) : null;
-          const next = remote && rev !== base.rev ? S.normalize(merge(remote, local, base.data)) : local;
-          if (remote && same(next, remote)) return { rev, data: remote };
-          tx.set(this.ref, { json: JSON.stringify(next), rev: rev + 1, updatedAt: this.stamp(), updatedBy: this.device });
-          return { rev: rev + 1, data: next };
-        });
-        this.saveBase(result.rev, result.data);
-        this.pending = false;
-        if (same(S.data, local)) {
-          if (!same(result.data, local)) this.apply(result.data); // Änderungen anderer Geräte übernehmen
-          this.setState('ok');
-        } else {
-          // Während der Übertragung wurde weiter bearbeitet: neue Änderungen auf den Serverstand setzen
-          this.apply(S.normalize(merge(result.data, clone(S.data), local)));
+        for (let i = 0; i < 5; i++) {
+          const local = clone(S.data);
+          if (same(local, this.base.data) && this.base.rev > 0) break;
+          const r = await this.request('PUT', { baseRev: this.base.rev, data: local, device: this.device });
+          if (r.status === 200 && r.json) {
+            this.saveBase(r.json.rev, local);
+            if (!this.again && same(S.data, local)) break;
+            this.again = false;
+            continue;
+          }
+          if (r.status === 409 && r.json) {
+            const remote = S.normalize(r.json.data);
+            const merged = S.normalize(merge(remote, local, this.base.data));
+            const base = this.base.data;
+            this.saveBase(r.json.rev, remote);
+            // während der Übertragung entstandene Änderungen erhalten
+            this.apply(same(S.data, local) ? merged : S.normalize(merge(merged, clone(S.data), local)));
+            if (r.json.updatedBy && r.json.updatedBy !== this.device && !same(remote, base)) UP.ui.toast(`Änderungen von ${r.json.updatedBy} übernommen`);
+            continue;
+          }
+          if (r.status === 401) return this.setState('auth');
+          throw new Error(`HTTP ${r.status}: ${(r.json && r.json.error) || ''}`);
+        }
+        this.setState('ok');
+      } catch (e) {
+        this.failed(e);
+      } finally {
+        this.busy = false;
+        if (this.again) {
+          this.again = false;
           this.schedule();
         }
-      } catch (e) {
-        this.pending = true;
-        this.setState(this.isOffline(e) ? 'offline' : 'error', e);
-        clearTimeout(this.retry);
-        this.retry = setTimeout(() => this.pending && this.push(), 15000);
       }
     },
 
-    /** Änderungen anderer Geräte in Echtzeit übernehmen */
-    listen() {
-      if (this.unsub) this.unsub();
-      this.unsub = this.ref.onSnapshot(
-        (snap) => {
-          if (!snap.exists || snap.metadata.hasPendingWrites) return;
-          const d = snap.data();
-          if (this.base && d.rev <= this.base.rev) return;
-          if (this.base && !same(UP.store.data, this.base.data)) return this.push(); // eigene offene Änderungen
-          const remote = JSON.parse(d.json);
-          this.saveBase(d.rev, remote);
-          this.apply(remote);
-          if (d.updatedBy !== this.device) UP.ui.toast(`Aktualisiert von ${d.updatedBy || 'anderem Gerät'}`);
-          this.setState('ok');
-        },
-        (e) => this.setState(this.isOffline(e) ? 'offline' : 'error', e)
-      );
-    },
-
-    /** Neues Team anlegen: zufälligen Schlüssel erzeugen, aktuellen Stand hochladen */
-    createTeam() {
-      this.storeKey(randomKey());
-      this.base = null;
-      this.connect();
-    },
-    /** Mit bestehendem Team verbinden (Link oder Schlüssel) */
-    join(input) {
-      const m = String(input || '').trim().match(/([A-Za-z0-9_-]{32,64})\s*$/);
-      if (!m) return false;
-      this.storeKey(m[1]);
-      this.loadBase();
-      this.connect();
-      return true;
-    },
-    /** Dieses Gerät trennen (Daten bleiben lokal erhalten) */
-    disconnect() {
-      if (this.unsub) this.unsub();
-      this.unsub = null;
-      this.ready = false;
-      clearTimeout(this.retry);
+    /** Änderungen anderer Geräte abholen */
+    async pull() {
+      if (this.busy || this.timer) return;
       try {
-        localStorage.removeItem(KEY_STORE);
-        localStorage.removeItem(BASE_STORE);
+        const r = await this.request('GET');
+        if (r.status === 401) return this.setState('auth');
+        if (r.status !== 200 || !r.json) throw new Error(`HTTP ${r.status}`);
+        const cur = r.json;
+        if (!cur.exists || cur.rev <= this.base.rev) {
+          if (this.state !== 'pending') this.setState('ok');
+          this.lastSync = new Date();
+          return;
+        }
+        const S = UP.store;
+        if (!same(S.data, this.base.data)) return this.push(); // eigene offene Änderungen → zusammenführen
+        const remote = S.normalize(cur.data);
+        this.saveBase(cur.rev, remote);
+        this.apply(remote);
+        if (cur.updatedBy && cur.updatedBy !== this.device) UP.ui.toast(`Aktualisiert von ${cur.updatedBy}`);
+        this.setState('ok');
       } catch (e) {
-        /* */
+        this.failed(e);
       }
-      this.key = null;
-      this.base = null;
-      this.setState('setup');
     },
 
     /* --------------------------------------------------------- Dialog */
     dialog() {
-      const { esc, icon, $, openDialog, toast, confirmDialog } = UP.ui;
-      const fmtTime = (d) => (d ? d.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }) : '–');
-      const fixedKey = validKey(cfg.teamKey) && this.key === cfg.teamKey;
+      const { esc, icon, $, openDialog, toast } = UP.ui;
+      const fmtTime = (d) => (d ? d.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '–');
       let dlg;
       const body = () => {
-        if (!this.key) {
-          return `<p class="lead-text">Alle Geräte, die mit demselben Team verbunden sind, sehen denselben Planungsstand – ohne Anmeldung.</p>
-            <div class="sync-choice">
-              <button class="sync-opt" data-create>${icon('plus')}<b>Neues Team anlegen</b><span>Der Stand dieses Geräts wird zum gemeinsamen Ausgangsstand. Danach den Einrichtungslink an die anderen Geräte geben.</span></button>
-              <div class="sync-opt as-form">${icon('users')}<b>Mit bestehendem Team verbinden</b><span>Einrichtungslink oder Teamschlüssel einfügen:</span>
-                <div class="inline"><input class="input" id="sync-join" placeholder="https://…#sync=… oder Schlüssel" autocomplete="off" spellcheck="false"><button class="btn primary" data-join>Verbinden</button></div></div>
-            </div>`;
-        }
-        const states = { ok: ['ok', 'Synchronisiert'], pending: ['warn', 'Überträgt …'], sync: ['warn', 'Gleicht ab …'], offline: ['danger', 'Offline'], error: ['danger', 'Fehler'], setup: ['', 'Nicht verbunden'] };
+        const states = { ok: ['ok', 'Gespeichert'], pending: ['warn', 'Speichert …'], sync: ['warn', 'Gleicht ab …'], offline: ['danger', 'Offline'], error: ['danger', 'Fehler'], auth: ['danger', 'Schlüssel nötig'] };
         const [cls, label] = states[this.state] || ['', this.state];
-        return `<div class="sync-status"><span class="badge ${cls}">${label}</span><span>Letzter Abgleich: ${fmtTime(this.lastSync)}</span></div>
+        return `<p class="lead-text">Der Planungsstand wird automatisch in Cloudflare KV gespeichert. Jedes Gerät, das diese Adresse öffnet, sieht denselben Stand; Änderungen anderer Geräte erscheinen nach wenigen Sekunden.</p>
+          <div class="sync-status"><span class="badge ${cls}">${label}</span><span>Letzter Abgleich: ${fmtTime(this.lastSync)}</span>${this.base ? `<span>Version ${this.base.rev}</span>` : ''}</div>
           <div class="form-grid" style="margin-top:14px">
             <div class="field span-2"><label for="sync-dev">Name dieses Geräts</label><input class="input" id="sync-dev" value="${esc(this.device)}" maxlength="40"><span class="hint">erscheint auf anderen Geräten bei „Aktualisiert von …“</span></div>
-            ${fixedKey ? `<div class="span-2 notice info">${icon('info', 'sm')}<span>Der Teamschlüssel ist fest in der Konfiguration hinterlegt – alle Geräte, die diese Adresse öffnen, sind automatisch verbunden.</span></div>` : `
-            <div class="field span-2"><label for="sync-link">Einrichtungslink für weitere Geräte</label>
-              <div class="inline"><input class="input" id="sync-link" readonly value="${esc(this.link)}" style="flex:1;font-family:ui-monospace,monospace;font-size:12px"><button class="btn" data-copy>${icon('copy', 'sm')}Kopieren</button></div>
-              <span class="hint">Einmal auf dem anderen Gerät öffnen – danach synchronisiert es dauerhaft. Wie ein Schlüssel behandeln: Wer den Link hat, kann die Planung sehen und ändern.</span></div>`}
+            ${this.state === 'auth' || this.token ? `<div class="field span-2"><label for="sync-key">Zugangsschlüssel</label><div class="inline"><input class="input" id="sync-key" type="password" value="${esc(this.token)}" autocomplete="off" style="flex:1"><button class="btn primary" data-key>Speichern</button></div><span class="hint">nur nötig, wenn auf dem Server SYNC_TOKEN gesetzt ist</span></div>` : ''}
           </div>`;
       };
-      const footer = () =>
-        this.key
-          ? `${fixedKey ? '' : `<button class="btn danger" data-disconnect>${icon('x', 'sm')}Gerät trennen</button>`}<div class="spacer"></div><button class="btn" data-now>${icon('redo', 'sm')}Jetzt abgleichen</button><button class="btn primary" data-close>Fertig</button>`
-          : `<div class="spacer"></div><button class="btn" data-close>Abbrechen</button>`;
+      const footer = () => `<div class="spacer"></div><button class="btn" data-now>${icon('redo', 'sm')}Jetzt abgleichen</button><button class="btn primary" data-close>Fertig</button>`;
       const render = () => {
         if (!dlg || !dlg.el.isConnected) return;
         $('.dlg-body', dlg.el).innerHTML = body();
         $('.dlg-foot', dlg.el).innerHTML = footer();
       };
       dlg = openDialog({
-        title: 'Synchronisierung',
-        subtitle: 'Planungsstand auf allen Geräten aktuell halten',
+        title: 'Cloud-Speicherung',
+        subtitle: 'Planungsstand auf allen Geräten aktuell',
         body: body(),
         footer: footer(),
         onClose: () => (this.onState = null),
         init: (el) => {
           this.onState = () => {
             const a = document.activeElement;
-            if (!(a && a.id === 'sync-dev')) render();
+            if (!(a && (a.id === 'sync-dev' || a.id === 'sync-key'))) render();
           };
-          el.addEventListener('click', async (e) => {
+          el.addEventListener('click', (e) => {
             const b = e.target.closest('button');
             if (!b) return;
-            if (b.hasAttribute('data-create')) this.createTeam();
-            if (b.hasAttribute('data-join')) {
-              if (!this.join($('#sync-join', el).value)) toast('Kein gültiger Einrichtungslink bzw. Schlüssel.', { type: 'error' });
+            if (b.hasAttribute('data-now')) this.ready ? (same(UP.store.data, this.base.data) ? this.pull() : this.push()) : this.connect();
+            if (b.hasAttribute('data-key')) {
+              const v = $('#sync-key', el).value.trim();
+              v ? ls.set(TOKEN_STORE, v) : ls.del(TOKEN_STORE);
+              toast('Zugangsschlüssel gespeichert', { type: 'ok' });
+              this.ready ? this.push() : this.connect();
             }
-            if (b.hasAttribute('data-copy')) {
-              const inp = $('#sync-link', el);
-              try {
-                await navigator.clipboard.writeText(inp.value);
-              } catch (err) {
-                inp.select();
-                document.execCommand('copy');
-              }
-              toast('Einrichtungslink kopiert', { type: 'ok' });
-            }
-            if (b.hasAttribute('data-now')) this.push();
-            if (b.hasAttribute('data-disconnect')) {
-              const ok = await confirmDialog({ title: 'Gerät trennen?', message: 'Dieses Gerät synchronisiert danach nicht mehr. Die Daten bleiben in diesem Browser erhalten; die anderen Geräte sind nicht betroffen.', confirm: 'Trennen', danger: true });
-              if (ok) this.disconnect();
-            }
-            render();
           });
           el.addEventListener('change', (e) => {
             if (e.target.id === 'sync-dev') this.device = e.target.value;
-          });
-          el.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter' && e.target.id === 'sync-join') {
-              e.preventDefault();
-              el.querySelector('[data-join]').click();
-            }
           });
         }
       });

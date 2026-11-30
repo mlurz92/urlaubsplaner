@@ -224,14 +224,14 @@
     return api;
   }
 
-  function confirmDialog({ title, message, confirm = 'Bestätigen', danger = false }) {
+  function confirmDialog({ title, message, confirm = 'Bestätigen', cancel = 'Abbrechen', danger = false }) {
     return new Promise((resolve) => {
       let ok = false;
       const dlg = openDialog({
         title,
         size: 'sm',
         body: `<p style="margin:0;color:var(--text-2)">${message}</p>`,
-        footer: `<div class="spacer"></div><button class="btn" data-close>Abbrechen</button><button class="btn ${danger ? 'primary' : 'primary'}" data-ok ${danger ? 'style="background:var(--danger);border-color:var(--danger)"' : ''}>${esc(confirm)}</button>`,
+        footer: `<div class="spacer"></div><button class="btn" data-close>${esc(cancel)}</button><button class="btn ${danger ? 'primary' : 'primary'}" data-ok ${danger ? 'style="background:var(--danger);border-color:var(--danger)"' : ''}>${esc(confirm)}</button>`,
         onClose: () => resolve(ok),
         init(d) {
           const b = d.querySelector('[data-ok]');

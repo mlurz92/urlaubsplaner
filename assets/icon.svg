@@ -1,13 +1,35 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
   <defs>
-    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#4c8cf5"/>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5b9bff"/>
       <stop offset=".55" stop-color="#2f6fde"/>
-      <stop offset="1" stop-color="#1f4aa8"/>
+      <stop offset="1" stop-color="#1c3f97"/>
     </linearGradient>
+    <linearGradient id="hd" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ff7a66"/>
+      <stop offset="1" stop-color="#e8483a"/>
+    </linearGradient>
+    <radialGradient id="sun" cx=".4" cy=".35" r=".7">
+      <stop offset="0" stop-color="#ffe08a"/>
+      <stop offset="1" stop-color="#ffb21e"/>
+    </radialGradient>
+    <filter id="sh" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#0b1d4d" flood-opacity=".35"/>
+    </filter>
   </defs>
-  <rect width="512" height="512" rx="112" fill="url(#g)"/>
-  <rect x="112" y="136" width="288" height="256" rx="44" fill="none" stroke="#fff" stroke-width="30"/>
-  <path d="M112 216h288M184 104v64M328 104v64" stroke="#fff" stroke-width="30" stroke-linecap="round"/>
-  <circle cx="256" cy="302" r="38" fill="#ffd166"/>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <path d="M0 112A112 112 0 0 1 112 0h288a112 112 0 0 1 112 112v40C380 120 160 110 0 190Z" fill="#fff" opacity=".08"/>
+  <g id="art" filter="url(#sh)">
+    <rect x="100" y="124" width="312" height="292" rx="44" fill="#fff"/>
+    <path d="M144 124h224a44 44 0 0 1 44 44v40H100v-40a44 44 0 0 1 44-44Z" fill="url(#hd)"/>
+    <rect x="166" y="92" width="28" height="68" rx="14" fill="#f3f6fc" stroke="#1c3f97" stroke-width="6"/>
+    <rect x="318" y="92" width="28" height="68" rx="14" fill="#f3f6fc" stroke="#1c3f97" stroke-width="6"/>
+    <g transform="translate(256 300)">
+      <g stroke="#ffb21e" stroke-width="14" stroke-linecap="round">
+        <path d="M0-82v-14M0 82v14M-82 0h-14M82 0h14M-58-58l-10-10M58 58l10 10M-58 58l-10 10M58-58l10-10"/>
+      </g>
+      <circle r="52" fill="url(#sun)"/>
+    </g>
+    <path d="M128 384c32-16 56-16 86 0s58 16 86 0 56-16 84 0v6a26 26 0 0 1-26 26H154a26 26 0 0 1-26-26Z" fill="#3fa9f5" opacity=".9"/>
+  </g>
 </svg>
