@@ -2,7 +2,7 @@
  * Service Worker: macht den Urlaubsplaner offline nutzbar und installierbar.
  * App-Dateien: zuerst Netz (immer aktuell), sonst Cache. CDN-Ressourcen: zuerst Cache.
  */
-const CACHE = 'urlaubsplaner-v5';
+const CACHE = 'urlaubsplaner-v6';
 const APP = [
   './',
   'index.html',

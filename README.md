@@ -122,9 +122,9 @@ Der aktuelle Planungsstand wird ohne Anmeldung und ohne Einrichtung in der App *
 **Verhalten**
 
 - **Speichern:** Jede Änderung wird nach ca. 0,7 s übertragen; beim Schließen bzw. Verlassen des Tabs sofort.
-- **Anderes Gerät öffnen:** Das Gerät lädt beim Start den gemeinsamen Stand aus KV. Hat es noch eigene Einträge, fragt die App einmalig: *Übernehmen* (Cloud-Stand ersetzt den lokalen) oder *Zusammenführen* (fehlende lokale Einträge werden ergänzt, Mitarbeitende über den Namen zugeordnet – keine Dubletten).
+- **Anderes Gerät öffnen:** Das Gerät lädt beim Start den gemeinsamen Stand aus KV und **springt automatisch in das Jahr mit Einträgen** (das angezeigte Jahr ist eine Geräteeinstellung; ohne diesen Sprung wirkte ein 2027er-Plan im Jahr 2026 leer). Zeigt ein Gerät später ein leeres Jahr, erscheint ein Hinweis mit „Zu JJJJ wechseln“. Hat es noch eigene Einträge, fragt die App einmalig: *Übernehmen* (Cloud-Stand ersetzt den lokalen) oder *Zusammenführen* (fehlende lokale Einträge werden ergänzt, Mitarbeitende über den Namen zugeordnet – keine Dubletten).
 - **Synchron halten:** Änderungen anderer Geräte werden alle 20 s, beim Zurückkehren in den Tab und bei wiederhergestellter Verbindung abgeholt („Aktualisiert von …“).
-- **Gleichzeitige Änderungen:** Der Server führt eine Revisionsnummer. Hat ein anderes Gerät zwischenzeitlich gespeichert, werden die Änderungen **je Eintrag zusammengeführt** (neu/geändert/gelöscht) und erneut gespeichert; nichts geht verloren.
+- **Gleichzeitige Änderungen:** Der Server führt eine Revisionsnummer und eine eindeutige Versionskennung je Speichervorgang. Hat ein anderes Gerät zwischenzeitlich gespeichert, werden die Änderungen **je Eintrag zusammengeführt** (neu/geändert/gelöscht) und erneut gespeichert; nichts geht verloren.
 - **Offline:** Änderungen bleiben lokal und werden bei Verbindung automatisch nachgetragen.
 - **Status:** Punkt am Wolken-Symbol in der Kopfzeile (grün = gespeichert, gelb = speichert, rot = offline/Fehler). Ein Klick zeigt letzten Abgleich, Version und den Gerätenamen.
 
@@ -139,7 +139,7 @@ Der aktuelle Planungsstand wird ohne Anmeldung und ohne Einrichtung in der App *
 - **Cloudflare Access** (Zero Trust) vor die Pages-Domain schalten – z. B. Anmeldung per E-Mail-Code nur für die Klinikadressen. Keine Änderung an der App nötig.
 - Oder Secret **`SYNC_TOKEN`** im Pages-Projekt setzen. Dann akzeptiert `/api/state` nur Anfragen mit diesem Schlüssel; er wird je Gerät einmalig im Wolken-Dialog eingegeben oder per Link `https://…/#key=<SCHLÜSSEL>` übernommen.
 
-**Grenzen:** KV ist „eventually consistent“: Auf Geräten an anderen Cloudflare-Standorten kann eine Änderung bis zu ~60 s später sichtbar werden. Die Revisionsprüfung fängt dadurch verursachte Konflikte über die Zusammenführung ab. Kostenloser Tarif: 1.000 Schreibvorgänge/Tag – für ein Team dieser Größe ausreichend.
+**Grenzen:** KV ist „eventually consistent“: Auf Geräten an anderen Cloudflare-Standorten kann eine Änderung bis zu ~60 s später sichtbar werden. Veraltete Antworten werden erkannt und ignoriert; überschreibt ein anderer Standort mit veralteten Daten eine Speicherung, erkennt das Gerät dies an der abweichenden Versionskennung und spielt seine Änderung erneut ein. Ein leerer Plan wird nie als Ausgangsstand hochgeladen. Kostenloser Tarif: 1.000 Schreibvorgänge/Tag – für ein Team dieser Größe ausreichend.
 
 ## Technik und Projektstruktur
 
